@@ -641,6 +641,48 @@
   to { transform: translate(-50%, -50%) rotate(-304deg) scaleY(0.28); }
 }
 
+@keyframes lume-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes lume-slide-in-right {
+  from { opacity: 0; transform: translateX(1.5rem); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes lume-zoom-in-95 {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes lume-scale-up {
+  from { opacity: 0; transform: translateY(0.5rem) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Entrance utilities referenced across drawers, overlays and modals. */
+.animate-in,
+.animate-fade-in,
+.animate-scale-up {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  animation-fill-mode: both;
+}
+
+.animate-in.fade-in,
+.fade-in { animation-name: lume-fade-in; }
+
+.animate-in.slide-in-from-right,
+.slide-in-from-right { animation-name: lume-slide-in-right; }
+
+.animate-in.zoom-in-95,
+.zoom-in-95 { animation-name: lume-zoom-in-95; }
+
+.animate-fade-in { animation-name: lume-fade-in; }
+
+.animate-scale-up { animation-name: lume-scale-up; }
+
 @media (max-width: 1024px) {
   .command-hero {
     grid-template-columns: 1fr;
