@@ -36,6 +36,9 @@ const LUME_FIELD_DEFINITIONS: Record<string, { label: string; required: boolean;
   compensation_disbursed_cr: { label: 'Compensation Disbursed (Cr)', required: false, type: 'number' },
 };
 
+export const LUME_FIELDS = Object.keys(LUME_FIELD_DEFINITIONS);
+const REQUIRED_FIELDS = LUME_FIELDS.filter(field => LUME_FIELD_DEFINITIONS[field].required);
+
 const STAGE_ALIASES: Record<string, StageType> = {
   'sia': 'SIA_APPRAISAL',
   'sia_appraisal': 'SIA_APPRAISAL',
@@ -73,14 +76,23 @@ const STAGE_ALIASES: Record<string, StageType> = {
   'completed': 'POSSESSION_TAKEOVER',
 };
 
+const stageLabels = new Map(Object.entries(STAGE_ALIASES));
+for (const stage of Object.values(STAGE_ALIASES)) {
+  stageLabels.set(stage.toLowerCase(), stage);
+}
+
+function resolveStage(rawStage: string): StageType | undefined {
+  const label = rawStage.toLowerCase().trim();
+  return stageLabels.get(label) ?? stageLabels.get(label.replace(/[\s_-]+/g, '_'));
+}
+
 export function normalizeStage(rawStage: string): StageType {
-  const normalized = rawStage.toLowerCase().trim().replace(/[\s\-_]+/g, '_');
-  return STAGE_ALIASES[normalized] || 'SIA_APPRAISAL';
+  return resolveStage(rawStage) ?? 'SIA_APPRAISAL';
 }
 
 export function detectColumns(headers: string[]): DatasetColumnMapping[] {
   const columnPatterns: Record<string, { patterns: RegExp[]; confidence: number }> = {
-    project_id: { patterns: [/^project.?id$/i, /^proj.?id$/i, /^id$/i, /^project_code$/i, /^project_code$/i], confidence: 0.9 },
+    project_id: { patterns: [/^project.?id$/i, /^proj.?id$/i, /^id$/i], confidence: 0.9 },
     title: { patterns: [/^title$/i, /^project.?name$/i, /^name$/i, /^corridor$/i], confidence: 0.85 },
     district: { patterns: [/^district$/i, /^dist$/i, /^jila$/i], confidence: 0.95 },
     state: { patterns: [/^state$/i, /^rajya$/i, /^pradesh$/i], confidence: 0.95 },
@@ -106,7 +118,9 @@ export function detectColumns(headers: string[]): DatasetColumnMapping[] {
   return headers.map(header => {
     const normalizedHeader = header.toLowerCase().trim().replace(/[\s\-_]+/g, '_');
 
-    let bestMatch: { field: string; confidence: number } = { field: header, confidence: 0 };
+    let bestMatch = LUME_FIELDS.includes(normalizedHeader)
+      ? { field: normalizedHeader, confidence: 1 }
+      : { field: '', confidence: 0 };
 
     for (const [field, def] of Object.entries(columnPatterns)) {
       for (const pattern of def.patterns) {
@@ -120,16 +134,16 @@ export function detectColumns(headers: string[]): DatasetColumnMapping[] {
 
     return {
       sourceColumn: header,
-      lumeField: bestMatch.field === header ? header : bestMatch.field,
-      confidence: bestMatch.field === header ? 0 : bestMatch.confidence,
-      autoDetected: bestMatch.field !== header,
+      lumeField: bestMatch.field,
+      confidence: bestMatch.confidence,
+      autoDetected: bestMatch.confidence > 0,
       sampleValues: [],
     };
   });
 }
 
 export function sanitizeCSVCell(value: string): string {
-  const trimmed = value.trim().replace(/^"|"$/g, '').trim();
+  const trimmed = value.trim().replace(/^"|"$/g, '').replace(/""/g, '"').trim();
   // Prevent CSV formula injection: cells starting with =, +, -, @, \t, \r
   if (/^[=+\-@\t\r]/.test(trimmed)) {
     return `'${trimmed}`;
@@ -138,29 +152,61 @@ export function sanitizeCSVCell(value: string): string {
 }
 
 export function parseCSV(content: string): { headers: string[]; rows: string[][] } {
-  const lines = content.trim().split(/\r?\n/);
-  if (lines.length === 0) return { headers: [], rows: [] };
+  let headers: string[] | undefined;
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let start = 0;
+  let quoted = false;
+  let afterQuote = false;
 
-  const headers = lines[0].split(',').map(h => sanitizeCSVCell(h));
-  const rows = lines.slice(1).filter(l => l.trim().length > 0).map(line => {
-    const values: string[] = [];
-    let current = '';
-    let inQuotes = false;
-    for (const char of line) {
-      if (char === '"') {
-        inQuotes = !inQuotes;
-      } else if (char === ',' && !inQuotes) {
-        values.push(sanitizeCSVCell(current));
-        current = '';
-      } else {
-        current += char;
+  const malformed = (reason: string) =>
+    new Error(`CSV record ${headers ? rows.length + 2 : 1}: ${reason}`);
+
+  // Keep the original field (including its outer quotes) until the record boundary is known.
+  for (let i = 0; i <= content.length; i++) {
+    const char = content[i];
+    if (quoted) {
+      if (i === content.length) throw malformed('unterminated quoted field');
+      if (char !== '"') continue;
+      if (content[i + 1] === '"') {
+        i++;
+        continue;
       }
+      quoted = false;
+      afterQuote = true;
+      continue;
     }
-    values.push(sanitizeCSVCell(current));
-    return values;
-  });
 
-  return { headers, rows };
+    if (char === '"') {
+      if (content.slice(start, i).trim()) throw malformed('unexpected quote in unquoted field');
+      quoted = true;
+      continue;
+    }
+    if (i < content.length && char !== ',' && char !== '\r' && char !== '\n') {
+      if (afterQuote && char.trim()) throw malformed('unexpected text after closing quote');
+      continue;
+    }
+
+    const raw = content.slice(start, i);
+    if (char === '\r' && content[i + 1] === '\n') i++;
+    start = i + 1;
+    afterQuote = false;
+    if (char !== ',' && !row.length && !raw.trim()) continue; // Blank line, not an empty cell.
+    row.push(sanitizeCSVCell(raw));
+    if (char === ',') continue;
+
+    if (!headers) {
+      headers = row;
+    } else {
+      if (row.length !== headers.length) {
+        throw malformed(`expected ${headers.length} columns, found ${row.length}`);
+      }
+      rows.push(row);
+    }
+    row = [];
+  }
+
+  return { headers: headers ?? [], rows };
 }
 
 export function parseJSON(content: string): { headers: string[]; rows: Record<string, string>[] } {
@@ -185,12 +231,51 @@ export function detectEncoding(_file: File): string {
   return 'UTF-8';
 }
 
+export function validateColumnMappings(headers: string[], mappings: DatasetColumnMapping[]) {
+  const active = mappings.filter(m => m.lumeField);
+  const indices = new Map<string, number>();
+  const errors: ValidationError[] = [];
+
+  for (const field of LUME_FIELDS) {
+    const matches = active.filter(m => m.lumeField === field);
+    const issue = (message: string) => {
+      // A mapping error applies to the file, not to one particular data row.
+      errors.push({ recordIndex: -1, field, severity: 'ERROR', message, currentValue: '' });
+    };
+    if (!matches.length) {
+      if (LUME_FIELD_DEFINITIONS[field].required) issue(`Missing mapping for required field "${field}"`);
+      continue;
+    }
+    if (matches.length > 1) {
+      issue(`Multiple columns map to "${field}". Choose one and skip or remap the others.`);
+      continue;
+    }
+
+    const source = matches[0].sourceColumn;
+    const index = headers.indexOf(source);
+    if (!source.trim() || index === -1) {
+      issue(`Missing source column for "${field}"`);
+    } else if (headers.lastIndexOf(source) !== index) {
+      issue(`Duplicate header "${source}". Give each column a unique name.`);
+    } else if (active.some(m => m.sourceColumn === source && m.lumeField !== field)) {
+      issue(`Column "${source}" is mapped to more than one field.`);
+    } else {
+      indices.set(field, index);
+    }
+  }
+
+  const covered = REQUIRED_FIELDS.filter(field => indices.has(field)).length;
+  const coveragePct = Math.round(1000 * covered / REQUIRED_FIELDS.length) / 10;
+  return { indices, errors, coveragePct };
+}
+
 export function validateDataset(
   rows: string[][],
   headers: string[],
   columnMappings: DatasetColumnMapping[]
 ): DatasetValidationReport {
-  const errors: ValidationError[] = [];
+  const { indices, errors, coveragePct } = validateColumnMappings(headers, columnMappings);
+  const invalidMappings = errors.length > 0;
   let validCount = 0;
   let incompleteCount = 0;
   let rejectedCount = 0;
@@ -201,19 +286,23 @@ export function validateDataset(
   let invalidCoordinates = 0;
   let contradictoryStatuses = 0;
 
-  const projectIdIndex = columnMappings.findIndex(m => m.lumeField === 'project_id');
-  const stageIndex = columnMappings.findIndex(m => m.lumeField === 'stage');
-  const dateStartIndex = columnMappings.findIndex(m => m.lumeField === 'stage_start_date');
-  const dateEndIndex = columnMappings.findIndex(m => m.lumeField === 'stage_end_date');
-  const latIndex = columnMappings.findIndex(m => m.lumeField === 'latitude');
-  const lngIndex = columnMappings.findIndex(m => m.lumeField === 'longitude');
-  const criticalityIndex = columnMappings.findIndex(m => m.lumeField === 'criticality');
-  const dependencyIndex = columnMappings.findIndex(m => m.lumeField === 'dependency_state');
-  const compensationIndex = columnMappings.findIndex(m => m.lumeField === 'compensation_state');
+  const projectIdIndex = indices.get('project_id') ?? -1;
+  const stageIndex = indices.get('stage') ?? -1;
+  const dateStartIndex = indices.get('stage_start_date') ?? -1;
+  const dateEndIndex = indices.get('stage_end_date') ?? -1;
+  const latIndex = indices.get('latitude') ?? -1;
+  const lngIndex = indices.get('longitude') ?? -1;
+  const criticalityIndex = indices.get('criticality') ?? -1;
+  const dependencyIndex = indices.get('dependency_state') ?? -1;
+  const compensationIndex = indices.get('compensation_state') ?? -1;
 
   const projectIds = new Set<string>();
 
   rows.forEach((row, idx) => {
+    if (invalidMappings) {
+      rejectedCount++;
+      return;
+    }
     let hasError = false;
     let hasWarning = false;
 
@@ -232,8 +321,8 @@ export function validateDataset(
     if (projectId) projectIds.add(projectId);
 
     if (stageIndex >= 0) {
-      const stage = row[stageIndex]?.trim().toLowerCase();
-      if (stage && !STAGE_ALIASES[stage] && !Object.values(STAGE_ALIASES).includes(stage as StageType)) {
+      const stage = row[stageIndex]?.trim();
+      if (stage && !resolveStage(stage)) {
         unknownStageLabels++;
         errors.push({
           recordIndex: idx,
@@ -301,39 +390,28 @@ export function validateDataset(
       }
     }
 
-    const requiredFields = columnMappings.filter(m => {
-      const fieldDef = LUME_FIELD_DEFINITIONS[m.lumeField];
-      return fieldDef?.required;
-    });
-
-    let missingRequired = false;
-    for (const mapping of requiredFields) {
-      const colIdx = headers.indexOf(mapping.sourceColumn);
-      if (colIdx >= 0 && (!row[colIdx] || row[colIdx].trim() === '')) {
+    for (const field of REQUIRED_FIELDS) {
+      const colIdx = indices.get(field);
+      if (colIdx === undefined || !row[colIdx]?.trim()) {
         errors.push({
           recordIndex: idx,
-          field: mapping.lumeField,
+          field,
           severity: 'ERROR',
-          message: `Required field "${mapping.sourceColumn}" is empty`,
+          message: `Required field "${field}" is empty`,
           currentValue: '',
         });
-        missingRequired = true;
         hasError = true;
       }
     }
 
     if (hasError) {
       rejectedCount++;
-    } else if (hasWarning || missingRequired) {
+    } else if (hasWarning) {
       incompleteCount++;
     } else {
       validCount++;
     }
   });
-
-  const totalRequired = columnMappings.filter(m => LUME_FIELD_DEFINITIONS[m.lumeField]?.required).length;
-  const mappedRequired = columnMappings.filter(m => LUME_FIELD_DEFINITIONS[m.lumeField]?.required && m.confidence > 0.5).length;
-  const coveragePct = totalRequired > 0 ? (mappedRequired / totalRequired) * 100 : 0;
 
   return {
     datasetId: '',
@@ -349,7 +427,7 @@ export function validateDataset(
     contradictoryStatuses,
     validationErrors: errors,
     validationTimestamp: new Date().toISOString(),
-    coveragePct: Math.round(coveragePct * 10) / 10,
+    coveragePct,
   };
 }
 
