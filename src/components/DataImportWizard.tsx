@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import {
   Upload,
   FileText,
@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import {
   ImportedDataset,
-  DatasetColumnMapping,
   DatasetValidationReport,
   ImportSourceMetadata,
 } from '../types';
@@ -23,6 +22,8 @@ import {
   parseCSV,
   parseJSON,
   detectColumns,
+  LUME_FIELDS,
+  validateColumnMappings,
   validateDataset,
   createImportedDataset,
   validateImportProvenance,
@@ -56,9 +57,11 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
 }) => {
   const [currentStep, setCurrentStep] = useState<WizardStep>('UPLOAD');
   const [dataset, setDataset] = useState<ImportedDataset | null>(null);
-  const [headers, setHeaders] = useState<string[]>([]);
   const [rows, setRows] = useState<string[][]>([]);
-  const [columnMappings, setColumnMappings] = useState<DatasetColumnMapping[]>([]);
+  const mappingCheck = useMemo(
+    () => dataset && validateColumnMappings(dataset.columns, dataset.columnMappings),
+    [dataset]
+  );
   const [validationReport, setValidationReport] = useState<DatasetValidationReport | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -105,6 +108,10 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
         parsedRows = parsed.rows.map(r => parsedHeaders.map(h => String(r[h] || '')));
       }
 
+      if (!parsedRows.length) {
+        setError('The file contains no data records.');
+        return;
+      }
       if (parsedRows.length > MAX_ROW_COUNT) {
         setError(`Dataset exceeds maximum limit of ${MAX_ROW_COUNT.toLocaleString()} rows (found ${parsedRows.length.toLocaleString()} rows).`);
         setIsProcessing(false);
@@ -113,24 +120,19 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
 
       const sha256 = await computeSha256Hex(content);
       setFileSha256(sha256);
-      setHeaders(parsedHeaders);
       setRows(parsedRows);
 
       const detectedMappings = detectColumns(parsedHeaders);
       const sampleRows = parsedRows.slice(0, 5);
-      const mappingsWithSamples = detectedMappings.map(m => {
-        const colIdx = parsedHeaders.indexOf(m.sourceColumn);
-        return {
-          ...m,
-          sampleValues: colIdx >= 0 ? sampleRows.map(r => r[colIdx] || '').filter(Boolean) : [],
-        };
-      });
-      setColumnMappings(mappingsWithSamples);
+      const mappingsWithSamples = detectedMappings.map((m, index) => ({
+        ...m,
+        sampleValues: sampleRows.map(r => r[index] || '').filter(Boolean),
+      }));
 
       const ds = createImportedDataset(
         file.name,
         file.size,
-        file.name.endsWith('.csv') ? 'CSV' : 'JSON',
+        isCSV ? 'CSV' : 'JSON',
         parsedHeaders,
         parsedRows.length,
         mappingsWithSamples
@@ -157,19 +159,17 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
   };
 
   const handleMappingChange = (index: number, lumeField: string) => {
-    setColumnMappings(prev => {
-      const updated = [...prev];
-      updated[index] = { ...updated[index], lumeField, confidence: updated[index].autoDetected ? 0.5 : updated[index].confidence };
-      return updated;
-    });
+    if (!dataset) return;
+    const columnMappings = [...dataset.columnMappings];
+    columnMappings[index] = { ...columnMappings[index], lumeField, autoDetected: false, confidence: 0 };
+    setDataset({ ...dataset, columnMappings });
+    setValidationReport(null);
   };
 
   const handleValidate = () => {
-    if (!dataset) return;
-    const report = validateDataset(rows, headers, columnMappings);
-    report.datasetId = dataset.id;
-    setValidationReport(report);
-    dataset.validationStatus = report.rejectedRecords > 0 ? 'PARTIAL' : 'PASSED';
+    if (!dataset || mappingCheck?.errors.length) return;
+    const report = validateDataset(rows, dataset.columns, dataset.columnMappings);
+    setValidationReport({ ...report, datasetId: dataset.id });
     setCurrentStep('SOURCE');
   };
 
@@ -183,7 +183,7 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
   };
 
   const handleImport = () => {
-    if (!dataset || !validationReport) return;
+    if (!dataset || !validationReport?.validRecords || mappingCheck?.errors.length) return;
     const metadata = buildSourceMetadata();
     const errors = validateImportProvenance(metadata);
     setSourceErrors(errors);
@@ -191,9 +191,11 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
       setCurrentStep('SOURCE');
       return;
     }
-    const datasetWithSource: ImportedDataset = metadata
-      ? { ...dataset, sourceMetadata: metadata }
-      : dataset;
+    const datasetWithSource: ImportedDataset = {
+      ...dataset,
+      validationStatus: validationReport.rejectedRecords > 0 ? 'PARTIAL' : 'PASSED',
+      sourceMetadata: metadata ?? undefined,
+    };
     onImportComplete(datasetWithSource, validationReport);
     onClose();
     resetWizard();
@@ -202,9 +204,7 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
   const resetWizard = () => {
     setCurrentStep('UPLOAD');
     setDataset(null);
-    setHeaders([]);
     setRows([]);
-    setColumnMappings([]);
     setValidationReport(null);
     setError(null);
     setFileSha256(null);
@@ -250,16 +250,8 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
           {steps.map((step, idx) => (
             <React.Fragment key={step.id}>
               <button
-                onClick={() => {
-                  if (
-                    step.id === 'UPLOAD' ||
-                    (step.id === 'MAPPING' && dataset) ||
-                    (step.id === 'SOURCE' && dataset) ||
-                    (step.id === 'VALIDATION' && validationReport)
-                  ) {
-                    setCurrentStep(step.id);
-                  }
-                }}
+                disabled={idx >= steps.findIndex(s => s.id === currentStep)}
+                onClick={() => step.id === 'UPLOAD' ? resetWizard() : setCurrentStep(step.id)}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
                   currentStep === step.id
                     ? 'bg-emerald-600 text-white'
@@ -299,6 +291,7 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
                   <input
                     type="file"
                     accept=".csv,.json"
+                    disabled={isProcessing}
                     onChange={handleFileUpload}
                     className="hidden"
                   />
@@ -337,7 +330,17 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
                 <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">
                   {language === 'HI' ? 'कॉलम मैपिंग' : 'Column Mapping'} - Dataset Column to LUME Field
                 </div>
-                {columnMappings.map((mapping, idx) => (
+                {mappingCheck && (
+                  <div className="text-xs text-slate-300">
+                    Required field coverage: {mappingCheck.coveragePct}%
+                    {mappingCheck.errors.length > 0 && (
+                      <ul role="alert" className="mt-1 text-rose-300">
+                        {mappingCheck.errors.map(issue => <li key={issue.field}>{issue.message}</li>)}
+                      </ul>
+                    )}
+                  </div>
+                )}
+                {dataset.columnMappings.map((mapping, idx) => (
                   <div key={idx} className="flex items-center gap-3 bg-slate-800 rounded-xl p-3">
                     <div className="flex-1">
                       <div className="text-xs font-bold text-white">{mapping.sourceColumn}</div>
@@ -349,16 +352,17 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
                     </div>
                     <ArrowRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                     <select
+                      aria-label={`Map ${mapping.sourceColumn}`}
                       value={mapping.lumeField}
                       onChange={(e) => handleMappingChange(idx, e.target.value)}
                       className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500 min-w-[180px]"
                     >
-                      <option value={mapping.sourceColumn}>-- Skip --</option>
-                      {['project_id', 'title', 'district', 'state', 'authority', 'stage', 'criticality', 'latitude', 'longitude', 'notification_date', 'expected_duration', 'actual_duration', 'dependency_state', 'compensation_state', 'legal_state', 'outcome', 'area_hectares', 'landowners_count', 'budget_cr', 'compensation_disbursed_cr'].map(field => (
+                      <option value="">-- Skip --</option>
+                      {LUME_FIELDS.map(field => (
                         <option key={field} value={field}>{field.replace(/_/g, ' ')}</option>
                       ))}
                     </select>
-                    {mapping.confidence > 0 && (
+                    {mapping.autoDetected && (
                       <span className={`text-[10px] px-2 py-0.5 rounded ${
                         mapping.confidence >= 0.8 ? 'bg-emerald-950 text-emerald-300' : 'bg-amber-950 text-amber-300'
                       }`}>
@@ -371,7 +375,7 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
 
               <div className="flex justify-end gap-2">
                 <button
-                  onClick={() => setCurrentStep('UPLOAD')}
+                  onClick={resetWizard}
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-colors"
                 >
                   <ArrowLeft className="w-3.5 h-3.5 inline mr-1" />
@@ -379,7 +383,8 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
                 </button>
                 <button
                   onClick={handleValidate}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors"
+                  disabled={!!mappingCheck?.errors.length}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
                 >
                   {language === 'HI' ? 'सत्यापित करें' : 'Validate'}
                   <ArrowRight className="w-3.5 h-3.5 inline ml-1" />
@@ -588,7 +593,8 @@ export const DataImportWizard: React.FC<DataImportWizardProps> = ({
               <div className="flex gap-3">
                 <button
                   onClick={handleImport}
-                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-colors"
+                  disabled={!validationReport.validRecords}
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   Import Valid Records ({validationReport.validRecords.toLocaleString()})
